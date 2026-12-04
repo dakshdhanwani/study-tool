@@ -11,12 +11,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from src.ingestion.pdf_preflight import PDF_OCR_TEXT_MINIMUM
+
 try:
     import fitz  # PyMuPDF
     FITZ_AVAILABLE = True
 except ImportError:
     FITZ_AVAILABLE = False
-
 
 @dataclass
 class PageRecord:
@@ -54,12 +55,12 @@ def _batch_ocr_pages(records: list[PageRecord]):
 
     try:
         import google.generativeai as genai
-        from src.config import GEMINI_VISION_MODEL
+        from src.config import GEMINI_API_KEY, GEMINI_VISION_MODEL
         import PIL.Image
         import os
         import re
 
-        key = os.environ.get("GEMINI_API_KEY", "")
+        key = os.environ.get("GEMINI_API_KEY") or GEMINI_API_KEY
         if not key: return
         genai.configure(api_key=key)
         model = genai.GenerativeModel(GEMINI_VISION_MODEL)
@@ -109,7 +110,7 @@ def extract_pdf_pages(pdf_path: Path, output_image_dir: Optional[Path] = None) -
         text = page.get_text("text").strip()
 
         confidence = 1.0
-        if len(text) < 20:
+        if len(text) < PDF_OCR_TEXT_MINIMUM:
             confidence = 0.5  # Likely image-only page
 
         img_path = _render_page_image(page, output_image_dir, stem, page_num + 1)
@@ -159,7 +160,7 @@ def extract_slide_pages(pdf_path: Path, output_image_dir: Optional[Path] = None)
         if notes_parts:
             full_text += "\n\n[Speaker Notes]\n" + "\n".join(notes_parts)
 
-        confidence = 1.0 if len(slide_text) >= 20 else 0.5
+        confidence = 1.0 if len(slide_text) >= PDF_OCR_TEXT_MINIMUM else 0.5
         img_path = _render_page_image(page, output_image_dir, stem, page_num + 1)
 
         records.append(PageRecord(

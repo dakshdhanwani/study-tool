@@ -4,12 +4,11 @@ Evaluation tab: run the 30-question test set and report metrics.
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
+
 import streamlit as st
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
 
 
 def render_evaluation_tab():

@@ -1,22 +1,29 @@
-"""
-Sidebar: dark navy branding, API key management, corpus status,
-navigation (6 items), materials list, recent study threads.
-
-Backend calls are all UNCHANGED — only presentation is redesigned.
-"""
+"""Workspace navigation and on-demand Gemini setup."""
 from __future__ import annotations
 
+import json
 import os
-import sys
-from datetime import datetime, timezone
 from pathlib import Path
+import re
+from html import escape
+
 import streamlit as st
 
+from src.app.feedback import queue_toast
+from src.app.static.icons import icon, outline_button
+
 PROJECT_ROOT = Path(__file__).parent.parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
+_KEY_PLACEHOLDER = "your_gemini_api_key_here"
 
+_NAV_ITEMS = (
+    ("Ask", "ask", "message-square"),
+    ("Sources", "materials", "layers"),
+    ("Notes", "revision", "file-text"),
+    ("Citations", "citations", "quote"),
+    ("Study threads", "thread", "messages-square"),
+    ("Saved", "saved", "bookmark"),
+)
 
-# ── Cached helpers (scoped per user_id, cached 30 s) ──────────────────────────
 
 @st.cache_data(ttl=30, show_spinner=False)
 def _chunk_count(user_id: str) -> int:
@@ -36,241 +43,200 @@ def _registered_docs(user_id: str) -> list[dict]:
         return []
 
 
-# ── API key helpers ────────────────────────────────────────────────────────────
-
 def _active_key() -> str:
-    """Return the currently active API key (session → env)."""
-    return (
-        st.session_state.get("gemini_api_key", "")
-        or os.environ.get("GEMINI_API_KEY", "")
-    )
+    from src.config import GEMINI_API_KEY
+    key = (
+        st.session_state.get("gemini_api_key")
+        or os.environ.get("GEMINI_API_KEY")
+        or GEMINI_API_KEY
+    ).strip()
+    return "" if key == _KEY_PLACEHOLDER else key
 
 
 def _save_key_to_secrets(key: str) -> None:
-    """Persist key to .streamlit/secrets.toml so it survives app restarts."""
     secrets_path = PROJECT_ROOT / ".streamlit" / "secrets.toml"
     secrets_path.parent.mkdir(parents=True, exist_ok=True)
-    content = f'GEMINI_API_KEY = "{key}"\n'
+    content = f"GEMINI_API_KEY = {json.dumps(key)}\n"
+    if secrets_path.exists():
+        original = secrets_path.read_text(encoding="utf-8")
+        content = content + re.sub(r"(?m)^GEMINI_API_KEY\s*=.*(?:\n|$)", "", original)
     secrets_path.write_text(content, encoding="utf-8")
-
-
-def _apply_key(key: str) -> None:
-    """Store key in session state, OS environment, and local secrets file."""
-    key = key.strip()
-    st.session_state["gemini_api_key"] = key
-    os.environ["GEMINI_API_KEY"] = key
-    _save_key_to_secrets(key)
-
-
-# ── Timestamp formatter ────────────────────────────────────────────────────────
-
-def _fmt_ts(ts_str: str) -> str:
-    """Return a human-readable timestamp like 'Today, 2:36 AM'."""
-    if not ts_str:
-        return ""
     try:
-        ts = ts_str.rstrip("Z")
-        dt = datetime.fromisoformat(ts).replace(tzinfo=timezone.utc)
-        now = datetime.now(timezone.utc)
-        diff = (now - dt).days
-        time_str = dt.strftime("%I:%M %p").lstrip("0")
-        if diff == 0:
-            return f"Today, {time_str}"
-        elif diff == 1:
-            return f"Yesterday, {time_str}"
-        else:
-            return dt.strftime("%b %d, %I:%M %p").lstrip("0")
+        os.chmod(secrets_path, 0o600)
+    except OSError:
+        pass
+
+
+@st.dialog("Connect Gemini")
+def _api_key_dialog(reason: str, resume: tuple[str, ...]) -> None:
+    st.write(reason)
+    st.markdown("[Get a Gemini API key](https://aistudio.google.com/app/apikey)")
+    with st.form("gemini_key_form"):
+        key = st.text_input("Gemini API key", type="password", placeholder="AIza…")
+        save, cancel = st.columns(2, gap="small")
+        saved = save.form_submit_button("Save key", type="primary")
+        cancelled = cancel.form_submit_button("Cancel")
+        if cancelled:
+            st.rerun()
+        if saved:
+            key = key.strip()
+            if not key or key == _KEY_PLACEHOLDER:
+                st.error("Enter your Gemini API key.")
+                return
+            try:
+                _save_key_to_secrets(key)
+            except OSError as exc:
+                st.error(f"Could not save the key on this server: {exc}")
+                return
+            st.session_state.gemini_api_key = key
+            os.environ["GEMINI_API_KEY"] = key
+            if resume:
+                st.session_state["_gemini_resume"] = resume
+            queue_toast("Gemini key saved")
+            st.rerun()
+
+
+def has_api_key() -> bool:
+    return bool(_active_key())
+
+
+def request_api_key(
+    reason: str = "Add your API key to ask questions and transcribe scanned materials.",
+    resume: tuple[str, ...] = (),
+) -> None:
+    st.session_state["_gemini_dialog"] = (reason, resume)
+
+
+def ensure_api_key(reason: str, resume: tuple[str, ...]) -> bool:
+    if has_api_key():
+        return True
+    request_api_key(reason, resume)
+    return False
+
+
+def maybe_render_api_key_dialog() -> None:
+    request = st.session_state.pop("_gemini_dialog", None)
+    if request is not None:
+        _api_key_dialog(*request)
+
+
+def _show_study_thread(page: str) -> None:
+    from src.conversation.session import SessionManager
+
+    st.session_state.session_mgr = SessionManager(st.session_state.memory)
+    for key in ("example", "_gemini_resume", "_draft",
+                "cc_composer_input", "cc_thread_composer_input"):
+        st.session_state.pop(key, None)
+    st.session_state.page = page
+
+
+def switch_study_thread(session_id: str, page: str) -> None:
+    st.session_state.memory.switch_session(session_id)
+    _show_study_thread(page)
+
+
+def start_study_thread(page: str) -> None:
+    """Reuse the current empty thread or the unused draft from this browser session."""
+    memory = st.session_state.memory
+    if not any(turn["role"] == "user" for turn in memory.get_full_history()):
+        st.session_state["_empty_thread_id"] = memory.session_id
+        st.session_state.pop("example", None)
+        st.session_state.page = page
+        queue_toast("This thread is ready for your first question")
+        return
+
+    draft = st.session_state.get("_empty_thread_id")
+    if draft and draft != memory.session_id:
+        switch_study_thread(draft, page)
+        queue_toast("Reopened your empty thread")
+        return
+
+    st.session_state["_empty_thread_id"] = memory.new_session()
+    _show_study_thread(page)
+    queue_toast("Study thread created")
+
+
+def _render_recent_threads() -> None:
+    try:
+        sessions = [
+            row for row in st.session_state.memory.list_sessions()
+            if row.get("name") or row.get("topics") or row.get("docs_discussed")
+        ][:3]
     except Exception:
-        return ts_str[:10] if ts_str else ""
+        sessions = []
+
+    st.html('<div class="tc-side-label">Recent threads</div>')
+    if not sessions:
+        st.caption("Your threads will appear here.")
+        return
+
+    with st.container(key="recent_threads"):
+        for session in sessions:
+            topics = session.get("topics") or []
+            title = session.get("name") or (topics[0] if topics else "Untitled thread")
+            label = title if len(title) < 27 else title[:25] + "…"
+            if outline_button(label, "clock", key=f"t_{session['session_id']}",
+                              help=title, use_container_width=True):
+                switch_study_thread(session["session_id"], "thread")
+                st.rerun()
 
 
-# ── Main sidebar renderer ──────────────────────────────────────────────────────
+def _render_library(docs: list[dict]) -> None:
+    st.html('<div class="tc-side-label">Library</div>')
+    if not docs:
+        if outline_button("Add a source", "folder", key="sidebar_add_source",
+                          use_container_width=True):
+            st.session_state.page = "materials"
+            st.rerun()
+        return
+
+    rows = "".join(
+        f'<li>{icon("file-text", size=14)}<span>{escape(doc["source_file"])}</span></li>'
+        for doc in docs[:2]
+    )
+    st.markdown(
+        f'<ul class="tc-side-library" aria-label="Recent sources">{rows}</ul>',
+        unsafe_allow_html=True,
+    )
+
 
 def render_sidebar() -> None:
     with st.sidebar:
-
-        # ── Branding ─────────────────────────────────────────────────────────
         st.markdown(
-            "<div style='padding:18px 16px 6px'>"
-            "<div style='display:flex;align-items:center;gap:10px;margin-bottom:4px'>"
-            "<span style='font-size:1.5rem'>📘</span>"
-            "<span style='font-size:1.05rem;font-weight:700;color:#fff'>Course Companion</span>"
-            "</div>"
-            "<div style='font-size:.72rem;color:#4d5469;margin-bottom:8px'>"
-            "Your materials. Clear answers. Higher confidence."
-            "</div>"
-            "</div>",
+            '<div class="tc-brand">'
+            f'<span class="tc-brand-icon">{icon("book-open", size=22, stroke=1.8)}</span>'
+            '<span>TrueCite</span></div>',
             unsafe_allow_html=True,
         )
 
-        # ── Corpus status pill ────────────────────────────────────────────────
+        if outline_button("New study thread", "plus", key="sidebar_new_chat",
+                          type="primary", use_container_width=True):
+            start_study_thread("ask")
+            st.rerun()
+
+        st.html('<div class="tc-side-label">Workspace</div>')
+        with st.container(key="workspace_nav"):
+            for label, page, symbol in _NAV_ITEMS:
+                active = st.session_state.page == page
+                if outline_button(label, symbol, key=f"nav_{page}",
+                                  type="primary" if active else "secondary", use_container_width=True):
+                    st.session_state.page = page
+                    st.rerun()
+
         user_id = st.session_state.get("user_id", "")
-        n_chunks = _chunk_count(user_id)
-        docs     = _registered_docs(user_id)
-        n_docs   = len(docs)
-        total_pages = sum(int(d.get("page_count", 0) or 0) for d in docs)
+        docs = _registered_docs(user_id)
+        _render_library(docs)
+        _render_recent_threads()
 
-        if n_chunks > 0:
-            st.markdown(
-                f"<div class='cc-corpus-pill'>"
-                f"<div class='cc-corpus-pill-dot green'></div>"
-                f"<div><strong style='color:#e2e8f0'>{n_docs} documents</strong>"
-                f" · {total_pages} pages · {n_chunks:,} chunks</div>"
-                f"</div>",
-                unsafe_allow_html=True,
-            )
-        else:
-            st.markdown(
-                "<div class='cc-corpus-pill'>"
-                "<div class='cc-corpus-pill-dot gray'></div>"
-                "<div>No corpus indexed yet</div>"
-                "</div>",
-                unsafe_allow_html=True,
-            )
-
-        st.divider()
-
-        # ── Navigation ────────────────────────────────────────────────────────
-        st.markdown("<div style='padding:0 8px'>", unsafe_allow_html=True)
-
-        if "page" not in st.session_state:
-            st.session_state.page = "ask"
-
-        nav_items = [
-            ("💬", "Ask",          "ask"),
-            ("📄", "Materials",    "materials"),
-            ("💭", "Study Thread", "thread"),
-            ("🔖", "Saved",        "saved"),
-            ("📋", "Revision",     "revision"),
-        ]
-
-        for icon, label, key_p in nav_items:
-            active = st.session_state.page == key_p
-            if st.button(
-                f"{icon}  {label}",
-                key=f"nav_{key_p}",
-                use_container_width=True,
-                type="primary" if active else "secondary",
-            ):
-                st.session_state.page = key_p
-                st.rerun()
-
-        st.markdown("</div>", unsafe_allow_html=True)
-        st.divider()
-
-        # ── Course Materials list ─────────────────────────────────────────────
-        col_mat, col_up = st.columns([3, 1])
-        with col_mat:
-            st.markdown(
-                "<div class='cc-sidebar-label'>Course Materials</div>",
-                unsafe_allow_html=True,
-            )
-        with col_up:
-            if st.button("＋", key="sidebar_upload_btn", help="Upload new materials"):
-                st.session_state.page = "materials"
-                st.rerun()
-
-        fmt_icon = {
-            "pdf-lecture": "📄", "pdf-slide": "📊",
-            "markdown": "📝", "text": "📄",
-            "handwritten": "✍️", "image-ocr": "✍️",
-        }
-
-        if docs:
-            for doc in docs[:8]:
-                icon = fmt_icon.get(doc.get("format", ""), "📄")
-                pg   = doc.get("page_count", "?")
-                nm   = doc["source_file"]
-                nm_short = (nm[:26] + "…") if len(nm) > 28 else nm
-                st.markdown(
-                    f"<div class='cc-mat-item'>"
-                    f"<span style='font-size:.9rem;flex-shrink:0'>{icon}</span>"
-                    f"<div>"
-                    f"<div class='cc-mat-item-name'>{nm_short}</div>"
-                    f"<div class='cc-mat-item-pages'>{pg} pages</div>"
-                    f"</div></div>",
-                    unsafe_allow_html=True,
-                )
-            if len(docs) > 8:
-                st.caption(f"  +{len(docs) - 8} more — see Materials page")
-        else:
-            st.caption("  No documents indexed yet.")
-
-        st.divider()
-
-        # ── Recent study threads ──────────────────────────────────────────────
-        st.markdown(
-            "<div class='cc-sidebar-label'>Recent Study Threads</div>",
-            unsafe_allow_html=True,
+        count = _chunk_count(user_id)
+        label = f"{len(docs)} indexed {'file' if len(docs) == 1 else 'files'}" if count else "No sources indexed"
+        state = "ready" if count else "empty"
+        st.html(
+            '<div class="tc-library-state">'
+            f'<span class="tc-status-dot {state}"></span><span>{label}</span></div>'
         )
 
-        try:
-            sessions = st.session_state.memory.list_sessions()[:5]
-            if sessions:
-                for s in sessions:
-                    topics = s.get("topics", [])
-                    name   = s.get("name") or (topics[0] if topics else "Study session")
-                    ts     = _fmt_ts(s.get("created_at", ""))
-                    label  = f"💬  {name[:28]}"
-                    if st.button(label, key=f"t_{s['session_id']}", use_container_width=True):
-                        st.session_state.memory.switch_session(s["session_id"])
-                        from src.conversation.session import SessionManager
-                        st.session_state.session_mgr = SessionManager(st.session_state.memory)
-                        st.session_state.page = "thread"
-                        st.rerun()
-                    if ts:
-                        st.caption(f"   {ts}")
-            else:
-                st.caption("  No threads yet. Ask a question to start one.")
-        except Exception:
-            st.caption("  —")
-
-        st.divider()
-
-        # ── API key management ────────────────────────────────────────────────
-        key = _active_key()
-        if key:
-            masked = key[:6] + "…" + key[-4:] if len(key) > 12 else "••••••••"
-            st.markdown(
-                f"🟢 <small><b>Gemini key</b> · <code>{masked}</code></small>",
-                unsafe_allow_html=True,
-            )
-            with st.expander("🔑 Change API key"):
-                new_k = st.text_input(
-                    "New API key", type="password",
-                    key="sidebar_change_key", placeholder="AIza…",
-                )
-                if st.button("Update key", key="update_key_btn"):
-                    if new_k.strip():
-                        _apply_key(new_k)
-                        st.success("Key updated and saved!")
-                        st.rerun()
-                    else:
-                        st.error("Please enter a key.")
-        else:
-            st.warning("⚠️ No API key set")
-            with st.expander("🔑 Enter Gemini API key", expanded=True):
-                st.markdown(
-                    "<small>Get a free key at "
-                    "[aistudio.google.com](https://aistudio.google.com/app/apikey)</small>",
-                    unsafe_allow_html=True,
-                )
-                new_k = st.text_input(
-                    "API key", type="password",
-                    key="sidebar_new_key", placeholder="AIza…",
-                )
-                if st.button("Save key", key="save_key_btn", type="primary"):
-                    if new_k.strip():
-                        _apply_key(new_k)
-                        st.success("Key saved!")
-                        st.rerun()
-                    else:
-                        st.error("Please enter a key first.")
-
-        # ── Footer ────────────────────────────────────────────────────────────
-        st.markdown(
-            "<div style='font-size:.72rem;color:#3d4456;padding:12px 0 4px'>"
-            "🌙 Study smarter. Trust your sources."
-            "</div>",
-            unsafe_allow_html=True,
-        )
+        connected = has_api_key()
+        if outline_button("Gemini settings" if connected else "Connect Gemini", "settings",
+                          key="gemini_settings", use_container_width=True):
+            request_api_key()

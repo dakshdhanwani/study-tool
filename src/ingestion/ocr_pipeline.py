@@ -14,7 +14,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
-from src.config import GEMINI_VISION_MODEL
+from src.config import GEMINI_API_KEY, GEMINI_VISION_MODEL
 
 # Lazy import to avoid errors at module load if key not set yet
 _genai = None
@@ -79,7 +79,7 @@ def ocr_with_gemini_vision(
     """
     genai = _get_genai()
 
-    key = api_key or os.environ.get("GEMINI_API_KEY", "")
+    key = api_key or os.environ.get("GEMINI_API_KEY") or GEMINI_API_KEY
     if not key:
         return OCRResult(
             text="[OCR FAILED: No GEMINI_API_KEY set]",
